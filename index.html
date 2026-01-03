@@ -419,6 +419,13 @@
         firebase.initializeApp(firebaseConfig);
         const database = firebase.database();
 
+        // --- GLOBAL CACHES (Used for faster table redraws) ---
+        let allUsersCache = [];
+        let pendingDepositsCache = [];
+        let pendingWithdrawalsCache = [];
+        let allInvestorsCache = [];
+
+
         // --- 2. AUTHENTICATION ---
         function checkAdminLogin() {
             const pass = document.getElementById('adminPassword').value;
@@ -431,11 +438,10 @@
         }
         function logout() { location.reload(); }
 
-        // --- 3. DASHBOARD LOGIC ---
+        // --- 3. DASHBOARD INITIALIZATION (ONCE) ---
         function initDashboard() {
-            // Changed from loadUsers() to loadUsersOnce()
+            // Load users first, then dependents
             loadUsersOnce().then(() => {
-                // All other loads depend on the user cache, so load them afterwards
                 loadDeposits();
                 loadWithdrawals();
                 loadPlans();
@@ -455,10 +461,7 @@
         }
 
         // --- 4. USER MANAGEMENT (OPTIMIZED FOR SPEED: ONCE) ---
-        let allUsersCache = [];
-        // Changed function name to reflect 'once' usage for better performance initially
         function loadUsersOnce() {
-            // Use once instead of on for faster initial load
             return database.ref('users').once('value').then(snapshot => {
                 const users = snapshot.val();
                 if(!users) return;
@@ -520,7 +523,6 @@
             
             const invContainer = document.getElementById('userInvestmentsList');
             invContainer.innerHTML = 'Loading...';
-            // Use once for this modal fetch
             database.ref('user_investments/' + encodedPhone).once('value', snap => {
                 const invs = snap.val();
                 invContainer.innerHTML = '';
@@ -536,7 +538,6 @@
             }).then(() => { 
                 alert('Updated!'); 
                 closeModal('editUserModal'); 
-                // Re-load users for update in table, use once
                 loadUsersOnce(); 
             });
         }
@@ -546,135 +547,167 @@
                 database.ref('users/' + key).remove();
                 database.ref('user_investments/' + key).remove();
                 alert('Deleted.'); closeModal('editUserModal');
-                // Re-load users for update in table, use once
                 loadUsersOnce();
             }
         }
 
-        // --- 6. REQUESTS MANAGEMENT (PENDING - OPTIMIZED FOR SPEED: ONCE) ---
+        // --- 6. REQUESTS MANAGEMENT (PENDING - OPTIMIZED FOR SPEED: ONCE & CACHING) ---
+        function renderDepositTable(data) {
+            const tbody = document.getElementById('depositTableBody');
+            tbody.innerHTML = '';
+            let count = 0;
+            if(data && data.length > 0) {
+                data.forEach(d => {
+                    count++;
+                    tbody.innerHTML += `<tr>
+                        <td>${d.userPhone}</td>
+                        <td style="color:green; font-weight:bold;">${d.amount}</td>
+                        <td>${d.method} (${d.transactionId})</td>
+                        <td>${new Date(d.timestamp).toLocaleTimeString()}</td>
+                        <td>
+                            <button class="btn btn-approve" onclick="approveDeposit('${d.key}', '${d.userPhone}', ${d.amount}, '${d.historyId}')">Approve</button>
+                            <button class="btn btn-delete" onclick="rejectDeposit('${d.key}', '${d.userPhone}', '${d.historyId}')">Reject</button>
+                        </td>
+                    </tr>`;
+                });
+            } else tbody.innerHTML = '<tr><td colspan="5">No pending deposits.</td></tr>';
+            document.getElementById('pendingDepositsCount').innerText = count;
+        }
+
         function loadDeposits() {
-            // Use once
             database.ref('deposit_requests').orderByChild('status').equalTo('Pending').once('value').then(snap => {
                 const data = snap.val();
-                const tbody = document.getElementById('depositTableBody');
-                tbody.innerHTML = '';
-                let count = 0;
+                pendingDepositsCache = [];
                 if(data) {
                     Object.keys(data).forEach(key => {
                         const d = data[key];
-                        count++;
-                        tbody.innerHTML += `<tr>
-                            <td>${d.userPhone}</td>
-                            <td style="color:green; font-weight:bold;">${d.amount}</td>
-                            <td>${d.method} (${d.transactionId})</td>
-                            <td>${new Date(d.timestamp).toLocaleTimeString()}</td>
-                            <td>
-                                <button class="btn btn-approve" onclick="approveDeposit('${key}', '${d.userPhone}', ${d.amount}, '${d.historyId}')">Approve</button>
-                                <button class="btn btn-delete" onclick="rejectDeposit('${key}', '${d.userPhone}', '${d.historyId}')">Reject</button>
-                            </td>
-                        </tr>`;
+                        d.key = key;
+                        pendingDepositsCache.push(d);
                     });
-                } else tbody.innerHTML = '<tr><td colspan="5">No pending deposits.</td></tr>';
-                document.getElementById('pendingDepositsCount').innerText = count;
+                }
+                renderDepositTable(pendingDepositsCache);
             });
+        }
+
+        function renderWithdrawalTable(data) {
+            const tbody = document.getElementById('withdrawalTableBody');
+            tbody.innerHTML = '';
+            let count = 0;
+            if(data && data.length > 0) {
+                data.forEach(w => {
+                    count++;
+                    
+                    // 1. **NAME LOOKUP LOGIC**
+                    const encodedPhone = encodeURIComponent(w.userPhone);
+                    const user = allUsersCache.find(u => u.key === encodedPhone);
+                    
+                    let accountHolderName = 'N/A';
+                    if (user && user.bankDetails && user.bankDetails.accountName) {
+                        accountHolderName = user.bankDetails.accountName;
+                    } else {
+                        accountHolderName = w.userPhone; 
+                    }
+
+                    // 2. **10% FEE LOGIC**
+                    const originalAmount = parseFloat(w.amount);
+                    const fee = originalAmount * 0.10;
+                    const netAmount = originalAmount - fee;
+                    
+                    tbody.innerHTML += `<tr>
+                        <td>${w.userPhone}</td>
+                        <td style="font-weight:bold; color:var(--primary-color);">${accountHolderName}</td> 
+                        <td style="color:red; font-weight:bold;">${netAmount.toFixed(2)} ETB 
+                            <span style="font-size:0.8em; color:#666; display:block;">(Original: ${originalAmount.toFixed(2)})</span>
+                        </td>
+                        <td>${w.bankName} - ${w.bankAccount}</td>
+                        <td>
+                            <button class="btn btn-approve" onclick="approveWithdrawal('${w.key}', '${w.userPhone}', '${w.historyId}')">Approve</button>
+                            <button class="btn btn-delete" onclick="rejectWithdrawal('${w.key}', '${w.userPhone}', ${originalAmount}, '${w.historyId}')">Reject</button>
+                        </td>
+                    </tr>`;
+                });
+            } else tbody.innerHTML = '<tr><td colspan="5">No pending withdrawals.</td></tr>';
+            document.getElementById('pendingWithdrawalsCount').innerText = count;
         }
 
         function loadWithdrawals() {
-            // Use once
             database.ref('withdrawal_requests').orderByChild('status').equalTo('Pending').once('value').then(snap => {
                 const data = snap.val();
-                const tbody = document.getElementById('withdrawalTableBody');
-                tbody.innerHTML = '';
-                let count = 0;
+                pendingWithdrawalsCache = [];
                 if(data) {
                     Object.keys(data).forEach(key => {
                         const w = data[key];
-                        count++;
-                        
-                        // 1. **NAME LOOKUP LOGIC**
-                        const encodedPhone = encodeURIComponent(w.userPhone);
-                        const user = allUsersCache.find(u => u.key === encodedPhone);
-                        
-                        let accountHolderName = 'N/A';
-                        if (user && user.bankDetails && user.bankDetails.accountName) {
-                            accountHolderName = user.bankDetails.accountName;
-                        } else {
-                            accountHolderName = w.userPhone; 
-                        }
-
-                        // 2. **10% FEE LOGIC**
-                        const originalAmount = parseFloat(w.amount);
-                        const fee = originalAmount * 0.10;
-                        const netAmount = originalAmount - fee;
-                        
-                        tbody.innerHTML += `<tr>
-                            <td>${w.userPhone}</td>
-                            <td style="font-weight:bold; color:var(--primary-color);">${accountHolderName}</td> 
-                            <td style="color:red; font-weight:bold;">${netAmount.toFixed(2)} ETB 
-                                <span style="font-size:0.8em; color:#666; display:block;">(Original: ${originalAmount.toFixed(2)})</span>
-                            </td>
-                            <td>${w.bankName} - ${w.bankAccount}</td>
-                            <td>
-                                <button class="btn btn-approve" onclick="approveWithdrawal('${key}', '${w.userPhone}', '${w.historyId}')">Approve</button>
-                                <button class="btn btn-delete" onclick="rejectWithdrawal('${key}', '${w.userPhone}', ${originalAmount}, '${w.historyId}')">Reject</button>
-                            </td>
-                        </tr>`;
+                        w.key = key;
+                        pendingWithdrawalsCache.push(w);
                     });
-                } else tbody.innerHTML = '<tr><td colspan="5">No pending withdrawals.</td></tr>';
-                document.getElementById('pendingWithdrawalsCount').innerText = count;
+                }
+                renderWithdrawalTable(pendingWithdrawalsCache);
             });
         }
 
-        // --- 7. TRANSACTION APPROVAL LOGIC ---
+        // --- 7. TRANSACTION APPROVAL LOGIC (FAST UI UPDATE) ---
+        function updateTableAfterAction(id, type, status) {
+            let cache = type === 'deposit' ? pendingDepositsCache : pendingWithdrawalsCache;
+            
+            // Remove the item from the cache
+            cache = cache.filter(item => item.key !== id);
+
+            // Update the cache array
+            if (type === 'deposit') {
+                pendingDepositsCache = cache;
+                renderDepositTable(pendingDepositsCache);
+            } else {
+                pendingWithdrawalsCache = cache;
+                renderWithdrawalTable(pendingWithdrawalsCache);
+            }
+
+            // Also reload history and dashboard stats if the action was an approval
+            if (status === 'Approved') {
+                loadHistory();
+                loadUsersOnce();
+            }
+        }
+
         async function approveDeposit(id, phone, amount, historyId) {
-            if(!confirm('Approve?')) return;
+            if(!confirm('Approve Deposit? This will add the amount to the user\'s balance.')) return;
             const uRef = database.ref('users/' + encodeURIComponent(phone));
             await uRef.transaction(d => { if(d) { d.balance = (d.balance||0) + amount; d.totalRecharge = (d.totalRecharge||0) + amount; } return d; });
-            database.ref('deposit_requests/'+id).update({status: 'Approved'});
-            if(historyId) database.ref(`transaction_history/${encodeURIComponent(phone)}/${historyId}`).update({status:'Completed'});
+            await database.ref('deposit_requests/'+id).update({status: 'Approved'});
+            if(historyId) await database.ref(`transaction_history/${encodeURIComponent(phone)}/${historyId}`).update({status:'Completed'});
             
-            // Re-load the lists after action, use the 'once' functions
-            loadDeposits();
-            loadHistory();
-            loadUsersOnce();
+            updateTableAfterAction(id, 'deposit', 'Approved');
         }
-        function rejectDeposit(id, phone, historyId) {
-            if(!confirm('Reject?')) return;
-            database.ref('deposit_requests/'+id).update({status: 'Rejected'});
-            if(historyId) database.ref(`transaction_history/${encodeURIComponent(phone)}/${historyId}`).update({status:'Rejected'});
+
+        async function rejectDeposit(id, phone, historyId) {
+            if(!confirm('Reject Deposit?')) return;
+            await database.ref('deposit_requests/'+id).update({status: 'Rejected'});
+            if(historyId) await database.ref(`transaction_history/${encodeURIComponent(phone)}/${historyId}`).update({status:'Rejected'});
             
-            // Re-load the lists after action, use the 'once' functions
-            loadDeposits();
-            loadHistory();
+            updateTableAfterAction(id, 'deposit', 'Rejected');
         }
+
         async function approveWithdrawal(id, phone, historyId) {
-            if(!confirm('Approve Sent Money?')) return;
-            database.ref('users/' + encodeURIComponent(phone)).transaction(d => { if(d) d.totalWithdraw = (d.totalWithdraw||0)+1; return d; }); 
-            database.ref('withdrawal_requests/'+id).update({status: 'Approved'});
-            if(historyId) database.ref(`transaction_history/${encodeURIComponent(phone)}/${historyId}`).update({status:'Completed'});
+            if(!confirm('Approve Withdrawal? Assuming money is sent. User balance is already deducted.')) return;
+            await database.ref('users/' + encodeURIComponent(phone)).transaction(d => { if(d) d.totalWithdraw = (d.totalWithdraw||0)+1; return d; }); 
+            await database.ref('withdrawal_requests/'+id).update({status: 'Approved'});
+            if(historyId) await database.ref(`transaction_history/${encodeURIComponent(phone)}/${historyId}`).update({status:'Completed'});
             
-            // Re-load the lists after action, use the 'once' functions
-            loadWithdrawals();
-            loadHistory();
-            loadUsersOnce();
+            updateTableAfterAction(id, 'withdrawal', 'Approved');
         }
+
         async function rejectWithdrawal(id, phone, amount, historyId) {
-            if(!confirm('Reject and Refund?')) return;
-            // The amount here is the original requested amount, so we refund the full amount.
+            if(!confirm('Reject Withdrawal? This will refund the full original amount to the user.')) return;
+            // Refund the full amount (Original Requested Amount)
             const uRef = database.ref('users/' + encodeURIComponent(phone));
             await uRef.transaction(d => { if(d) d.balance = (d.balance||0) + amount; return d; });
-            database.ref('withdrawal_requests/'+id).update({status: 'Rejected'});
-            if(historyId) database.ref(`transaction_history/${encodeURIComponent(phone)}/${historyId}`).update({status:'Rejected'});
+            await database.ref('withdrawal_requests/'+id).update({status: 'Rejected'});
+            if(historyId) await database.ref(`transaction_history/${encodeURIComponent(phone)}/${historyId}`).update({status:'Rejected'});
             
-            // Re-load the lists after action, use the 'once' functions
-            loadWithdrawals();
-            loadHistory();
-            loadUsersOnce();
+            updateTableAfterAction(id, 'withdrawal', 'Rejected');
         }
 
         // --- 8. HISTORY LOGIC (OPTIMIZED FOR SPEED: ONCE) ---
         function loadHistory() {
-            // Use once
             database.ref('deposit_requests').once('value').then(snap => {
                 const data = snap.val();
                 const tbody = document.getElementById('historyDepositTable');
@@ -689,7 +722,6 @@
                     });
                 } else tbody.innerHTML = '<tr><td colspan="4">No history found.</td></tr>';
             });
-            // Use once
             database.ref('withdrawal_requests').once('value').then(snap => {
                 const data = snap.val();
                 const tbody = document.getElementById('historyWithdrawalTable');
@@ -706,10 +738,8 @@
             });
         }
 
-        // --- 9. NEW: INVESTOR CONTROL LOGIC (OPTIMIZED FOR SPEED: ONCE) ---
-        let allInvestorsCache = [];
+        // --- 9. INVESTOR CONTROL LOGIC (OPTIMIZED FOR SPEED: ONCE) ---
         function loadAllInvestors() {
-            // Use once
             database.ref('user_investments').once('value').then(snapshot => {
                 const data = snapshot.val();
                 const tbody = document.getElementById('investorTableBody');
@@ -789,8 +819,12 @@
         function updateInvestmentStatus(userKey, invId, newStatus) {
             database.ref(`user_investments/${userKey}/${invId}`).update({status: newStatus})
             .then(() => {
-                console.log("Status updated to " + newStatus);
-                loadAllInvestors(); // Re-load to update the table
+                // Update cache locally for immediate table redraw
+                const index = allInvestorsCache.findIndex(i => i.userKey === userKey && i.invId === invId);
+                if(index !== -1) {
+                    allInvestorsCache[index].status = newStatus;
+                    renderInvestorTable(allInvestorsCache);
+                }
             })
             .catch(e => alert("Error: " + e.message));
         }
@@ -799,8 +833,9 @@
             if(confirm("Permanently delete this investment?")) {
                 database.ref(`user_investments/${userKey}/${invId}`).remove()
                 .then(() => {
-                    alert("Deleted.");
-                    loadAllInvestors(); // Re-load to update the table
+                    // Update cache locally for immediate table redraw
+                    allInvestorsCache = allInvestorsCache.filter(i => !(i.userKey === userKey && i.invId === invId));
+                    renderInvestorTable(allInvestorsCache);
                 })
                 .catch(e => alert("Error: " + e.message));
             }
@@ -808,7 +843,6 @@
 
         // --- 10. PLANS & GIFT CODES (OPTIMIZED FOR SPEED: ONCE) ---
         function loadPlans() {
-            // Use once
             database.ref('investment_plans').once('value').then(snap => {
                 const plans = snap.val();
                 const container = document.getElementById('plansContainer');
@@ -841,7 +875,7 @@
             if(name && price) {
                 database.ref('investment_plans').push({ name, price, dailyProfit: profit, maturityDays: days, purchaseLimit: limit, logoURL: logo }).then(() => {
                     closeModal('createPlanModal');
-                    loadPlans(); // Reload plans after creation
+                    loadPlans(); 
                 });
             }
         }
@@ -858,11 +892,10 @@
             }).then(() => { 
                 alert(`Code: ${code}`); 
                 document.getElementById('giftAmount').value = ''; 
-                loadGiftCodes(); // Reload codes after generation
+                loadGiftCodes(); 
             });
         }
         function loadGiftCodes() {
-            // Use once
             database.ref('gift_codes').orderByChild('status').equalTo('active').once('value').then(snapshot => {
                 const codes = snapshot.val();
                 const container = document.getElementById('activeGiftCodesList');
